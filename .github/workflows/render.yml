@@ -1,0 +1,67 @@
+name: render
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    env:
+      COMP: AdultFilmsToHollywood
+      ENTRY: src/index.ts
+      TOTAL: "37792"
+      NAME: adult-films-to-hollywood
+      TAG: adult-films-to-hollywood-v1
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - name: Prepare
+        timeout-minutes: 15
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc || true
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          npm ci
+          npx remotion browser ensure
+          nproc; free -h; df -h /
+      - name: Render (one command, whole video)
+        timeout-minutes: 260
+        run: |
+          mkdir -p out
+          npx remotion render "$ENTRY" "$COMP" out/raw.mp4 --codec=h264 --crf=17 --x264-preset=veryfast --audio-codec=aac --audio-bitrate=320k --concurrency=$(nproc) --offthreadvideo-cache-size-in-bytes=1073741824 --timeout=120000 --log=info > render.log 2>&1 &
+          PID=$!
+          START=$(date +%s)
+          while kill -0 $PID 2>/dev/null; do
+            sleep 60
+            DONE=$(tail -c 4000 render.log | grep -oE "[0-9]+/$TOTAL" | tail -1 | cut -d/ -f1 || true)
+            EL=$(( $(date +%s) - START ))
+            if [ "${DONE:-0}" -gt 0 ]; then echo "$(date +%H:%M) $DONE/$TOTAL frames, about $(( EL * (TOTAL - DONE) / DONE / 60 )) min left"; fi
+          done
+          wait $PID || { tail -n 80 render.log; exit 1; }
+      - name: Final encode (grain, vignette, limiter)
+        timeout-minutes: 75
+        run: |
+          enc() { ffmpeg -y -hide_banner -loglevel error -i out/raw.mp4 -vf "noise=alls=5:allf=t,vignette=PI/6,format=yuv420p" -af "aresample=192000,alimiter=limit=0.79:attack=2:release=60:level=false,aresample=48000" -c:v libx264 -preset medium -crf $1 -maxrate $2 -bufsize 14M -r 30 -c:a aac -b:a 192k -ar 48000 -movflags +faststart "out/$NAME.mp4"; }
+          enc 21 7M
+          if [ "$(stat -c%s "out/$NAME.mp4")" -gt 1900000000 ]; then enc 23 5M; fi
+          ls -lh out
+      - name: SAVE THE VIDEO FIRST
+        timeout-minutes: 15
+        run: |
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "$NAME" --notes "render"
+          gh release upload "$TAG" "out/$NAME.mp4" --clobber
+      - name: QC (only warns)
+        continue-on-error: true
+        timeout-minutes: 25
+        run: |
+          F="out/$NAME.mp4"
+          { echo "expected $(( TOTAL / 30 )) s"
+            ffprobe -v error -show_entries stream=codec_type,duration,avg_frame_rate,width,height -of csv=p=0 "$F"
+            ffmpeg -hide_banner -nostats -i "$F" -vn -af ebur128=peak=true -f null - 2>&1 | grep -E "I:|Peak:" | tail -2
+            ffmpeg -hide_banner -nostats -i "$F" -an -vf "freezedetect=n=-60dB:d=0.7,blackdetect=d=0.7:pix_th=0.05" -f null - 2>&1 | grep -oE "(freeze_start: [0-9.]+|black_start:[0-9.]+)" || echo "no freeze or black"
+          } | tee qc_report.txt
+          gh release upload "$TAG" qc_report.txt --clobber
